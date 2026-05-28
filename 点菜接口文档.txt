@@ -1,0 +1,197 @@
+二、后端接口设计
+2.1 记录用户点菜
+项目	内容
+接口路径	POST /api/orders
+是否需要认证	是（必须提供有效的 JWT token）
+请求格式	application/json
+响应格式	application/json
+
+请求头：
+text
+
+Authorization: Bearer <access_token>
+
+请求体：
+json
+
+{
+  "dish_name": "宫保鸡丁",      // 必填，菜品名称
+  "dish_price": 29.9,           // 可选，记录下单时价格
+  "quantity": 1                 // 可选，默认1
+}
+
+响应示例（成功 - 201 Created）：
+json
+
+{
+  "success": true,
+  "message": "点菜记录成功",
+  "data": {
+    "id": "a1b2c3d4-...",
+    "dish_name": "宫保鸡丁",
+    "quantity": 1,
+    "order_time": "2026-05-28T14:35:22.123Z"
+  }
+}
+
+响应示例（失败 - 400 Bad Request）：
+json
+
+{
+  "success": false,
+  "message": "dish_name 不能为空"
+}
+
+响应示例（未认证 - 401 Unauthorized）：
+json
+
+{
+  "detail": "Missing authentication token"
+}
+
+2.2 查询用户自己的点菜历史（可选，供前端展示）
+项目	内容
+接口路径	GET /api/orders
+是否需要认证	是
+请求参数（Query）	limit（默认50），offset（默认0）
+响应	订单列表（按 order_time 降序）
+
+响应示例：
+json
+
+{
+  "success": true,
+  "data": [
+    {
+      "id": "...",
+      "dish_name": "宫保鸡丁",
+      "dish_price": 29.9,
+      "quantity": 1,
+      "order_time": "2026-05-28T14:35:22.123Z"
+    }
+  ],
+  "total": 1
+}
+
+三、后端代码修改（FastAPI 示例）
+
+在 main.py 中添加以下接口：
+python
+
+from fastapi import Depends, HTTPException, status
+from pydantic import BaseModel
+from typing import Optional
+import uuid
+from supabase import Client
+
+# 依赖：获取当前用户 ID（从 JWT 解析）
+async def get_current_user_id(token: str = Depends(oauth2_scheme)):
+    try:
+        user = supabase.auth.get_user(token)
+        return user.user.id
+    except Exception:
+        raise HTTPException(status_code=401, detail="无效认证")
+
+class OrderCreate(BaseModel):
+    dish_name: str
+    dish_price: Optional[float] = None
+    quantity: int = 1
+
+@app.post("/api/orders", status_code=201)
+async def create_order(
+    order: OrderCreate,
+    user_id: str = Depends(get_current_user_id)
+):
+    if not order.dish_name:
+        raise HTTPException(status_code=400, detail="dish_name 不能为空")
+    
+    data = {
+        "user_id": user_id,
+        "dish_name": order.dish_name,
+        "dish_price": order.dish_price,
+        "quantity": order.quantity,
+        "order_time": "now()"  # 让数据库自动生成，或传 datetime.utcnow().isoformat()
+    }
+    try:
+        result = supabase.table("user_orders").insert(data).execute()
+        record = result.data[0]
+        return {
+            "success": True,
+            "message": "点菜记录成功",
+            "data": {
+                "id": record["id"],
+                "dish_name": record["dish_name"],
+                "quantity": record["quantity"],
+                "order_time": record["order_time"]
+            }
+        }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+# 查询历史（可选）
+@app.get("/api/orders")
+async def get_orders(
+    limit: int = 50,
+    offset: int = 0,
+    user_id: str = Depends(get_current_user_id)
+):
+    result = supabase.table("user_orders")\
+        .select("*")\
+        .eq("user_id", user_id)\
+        .order("order_time", desc=True)\
+        .range(offset, offset + limit - 1)\
+        .execute()
+    return {"success": True, "data": result.data, "total": len(result.data)}
+
+    注意：你需要确保已有 oauth2_scheme，如果没有，添加：
+    python
+
+    from fastapi.security import OAuth2PasswordBearer
+    oauth2_scheme = OAuth2PasswordBearer(tokenUrl="api/auth/signin")
+
+四、前端修改示例
+
+在用户点击“点菜”按钮时调用记录接口。
+javascript
+
+// 假设已有 token 存储在 localStorage
+const token = localStorage.getItem('access_token');
+
+async function recordOrder(dishName, dishPrice = null, quantity = 1) {
+    const response = await fetch('http://localhost:8000/api/orders', {
+        method: 'POST',
+        headers: {
+            'Content-Type': 'application/json',
+            'Authorization': `Bearer ${token}`
+        },
+        body: JSON.stringify({
+            dish_name: dishName,
+            dish_price: dishPrice,
+            quantity: quantity
+        })
+    });
+    if (response.ok) {
+        const data = await response.json();
+        console.log('记录成功', data);
+    } else {
+        const err = await response.json();
+        console.error('记录失败', err);
+        // 可提示用户，但不影响主流程（点菜依旧成功）
+    }
+}
+
+// 示例：在某个菜品的点击事件中调用
+document.getElementById('btn-kungpao').onclick = () => {
+    recordOrder('宫保鸡丁', 29.9, 1);
+    // 其他点菜逻辑（加入购物车、跳转等）
+};
+
+    建议：为避免等待后端响应影响用户体验，可先执行前端点菜逻辑，再异步调用记录接口（不等待）。
+
+五、检验标准
+检查项	正确标志
+表创建成功	Supabase 控制台能看到 user_orders 表
+插入记录	调用 POST /api/orders 返回 201，表中出现新行，user_id 与当前登录用户匹配
+时间正确	order_time 字段为接近调用时间的服务器时间
+查询历史	GET /api/orders 返回该用户的所有点菜记录
+RLS 生效	用不同用户的 token 请求，无法看到他人记录（返回空或 403）
